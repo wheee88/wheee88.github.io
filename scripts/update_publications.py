@@ -38,6 +38,10 @@ AUTHOR_IDS = ["A5043946628", "A5015337744"]
 # OpenAlex work ids that match the name filter but belong to other people.
 EXCLUDE_WORKS = {
     "W7117463295",  # Building Damage Assessment Captioning (remote sensing, UNIST)
+    # Same-name "H. Cho" co-author papers from unrelated researchers:
+    "W3043308624",  # Magnetic fabric ... Dadaepo Basin (geology, AGUFM 2014)
+    "W2073813042",  # Magnetic field anisotropy based MR tractography (J. Magn. Reson. 2011)
+    "W2085144041",  # 360° domain walls in NiFe/NiO film (J. Appl. Phys. 2000)
 }
 
 NAME_RE = re.compile(r"^hwan[\s-]?hee\s+cho$", re.I)
@@ -117,6 +121,18 @@ def norm_title(t):
     return re.sub(r"[^a-z0-9가-힣]", "", (t or "").lower())
 
 
+# Belt and braces: the same three same-name-author papers, matched by title, in
+# case OpenAlex re-indexes them under a new work id or ORCID gains a copy.
+EXCLUDE_TITLES = frozenset(norm_title(t) for t in (
+    "Magnetic fabric (anisotropy of magnetic susceptibility) constraints on "
+    "emplacement mechanism of clastic dikes: an example from the Cretaceous "
+    "Dadaepo Basin in SE Korea",
+    "Magnetic field anisotropy based MR tractography",
+    "Study of 360° domain walls in NiFe/NiO film by tip–sample interaction on "
+    "magnetic force microscope",
+))
+
+
 def fetch_orcid_missing(known, known_titles):
     """Return entries from the ORCID public record whose DOI is unknown."""
     req = urllib.request.Request(
@@ -143,6 +159,8 @@ def fetch_orcid_missing(known, known_titles):
             continue
         title = (((s.get("title") or {}).get("title") or {}).get("value") or "").strip()
         if not title or norm_title(title) in known_titles:
+            continue
+        if norm_title(title) in EXCLUDE_TITLES:
             continue
         pdate = s.get("publication-date") or {}
         year = int(((pdate.get("year") or {}).get("value")) or 0)
@@ -213,6 +231,8 @@ def main():
         if not work.get("title"):
             continue
         if not any(is_me(a) for a in work.get("authorships") or []):
+            continue
+        if norm_title(work.get("title")) in EXCLUDE_TITLES:
             continue
         entry = to_entry(work)
         added.append(entry)
