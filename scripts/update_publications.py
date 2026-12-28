@@ -17,16 +17,38 @@ Run by CI:     .github/workflows/update-data.yml (weekly)
 If a new paper does not appear within a few weeks of publication it is usually
 because OpenAlex has not indexed it yet, or indexed it under a stray author
 profile. In that case simply add the entry to _data/publications.yml by hand.
+
+OpenAlex retired the old "polite pool" (mailto) in 2026 and now uses free API
+keys. Without a key, requests share a tiny daily budget per network IP, and
+GitHub-hosted runners share theirs with everyone else on that IP, so a weekly
+run can suddenly get HTTP 429. The workflow passes the optional
+OPENALEX_API_KEY secret (sent as an Authorization: Bearer header); either way,
+requests are paced and 429/5xx responses are retried with Retry-After or
+exponential backoff. Nothing is written unless the whole fetch succeeds, so a
+failed run leaves the existing _data/publications.yml untouched.
 """
 
 import json
+import os
 import re
 import sys
+import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
 
 import yaml
+
+# Optional OpenAlex API key (GitHub Actions secret OPENALEX_API_KEY). With a key
+# the daily budget is $1 and is tied to the key instead of the runner's IP.
+OPENALEX_API_KEY = os.environ.get("OPENALEX_API_KEY", "").strip()
+USER_AGENT = "wheee88.github.io publication updater"
+
+RETRYABLE_STATUS = {429, 500, 502, 503, 504}
+MAX_ATTEMPTS = 6
+MAX_WAIT_SECONDS = 120  # a longer wait (e.g. daily budget reset) is left for the next run
+REQUEST_INTERVAL = 1.0  # seconds between requests; keyless limit is 10 requests/s
 
 # OpenAlex author profiles for Hwanhee Cho.
 # A5043946628 is the main profile linked to ORCID 0000-0002-4966-0099.
@@ -61,7 +83,77 @@ HEADER = (
 )
 
 
+def _error_body(err):
+    try:
+        body = json.loads(err.read().decode("utf-8", "replace"))
+        return body if isinstance(body, dict) else {}
+    except Exception:
+        return {}
+
+
+def _retry_wait(err, body):
+    """Seconds to wait from the Retry-After header, else the body's retryAfter."""
+    retry_after = err.headers.get("Retry-After") if err.headers else None
+    if retry_after:
+        try:
+            return max(0.0, float(retry_after))
+        except ValueError:
+            pass
+    value = body.get("retryAfter")
+    if isinstance(value, (int, float)):
+        return max(0.0, float(value))
+    return None
+
+
+_last_request_at = 0.0
+
+
+def fetch_json(url, headers, label="request"):
+    """GET a JSON URL with pacing and retries for 429/5xx (Retry-After aware)."""
+    global _last_request_at
+    for attempt in range(1, MAX_ATTEMPTS + 1):
+        pause = _last_request_at + REQUEST_INTERVAL - time.monotonic()
+        if pause > 0:
+            time.sleep(pause)
+        _last_request_at = time.monotonic()
+        req = urllib.request.Request(url, headers=headers)
+        try:
+            with urllib.request.urlopen(req, timeout=60) as resp:
+                return json.load(resp)
+        except urllib.error.HTTPError as err:
+            if err.code not in RETRYABLE_STATUS:
+                raise
+            body = _error_body(err)
+            reason = body.get("reason", "")
+            message = body.get("message", "")
+            wait = _retry_wait(err, body)
+            if wait is None:
+                wait = min(60.0, 2.0 ** attempt)  # 2, 4, 8, ... seconds
+            if attempt == MAX_ATTEMPTS or wait > MAX_WAIT_SECONDS:
+                hint = ""
+                if err.code == 429 and not OPENALEX_API_KEY and "api.openalex.org" in url:
+                    hint = ("; no OPENALEX_API_KEY is set and the keyless daily budget is "
+                            "shared per network IP — see https://openalex.org/settings/api-key")
+                print(f"{label}: HTTP {err.code} {reason} {message}".rstrip()
+                      + f"; giving up after {attempt} attempt(s) (wait {wait:.0f}s){hint}")
+                raise
+            print(f"{label}: HTTP {err.code} {reason}; retrying in {wait:g}s "
+                  f"(attempt {attempt}/{MAX_ATTEMPTS})")
+            time.sleep(wait)
+        except (urllib.error.URLError, TimeoutError, ConnectionError) as err:
+            if attempt == MAX_ATTEMPTS:
+                raise
+            wait = min(30.0, 2.0 ** attempt)
+            print(f"{label}: {err!r}; retrying in {wait:g}s (attempt {attempt}/{MAX_ATTEMPTS})")
+            time.sleep(wait)
+
+
 def fetch_works():
+    headers = {"User-Agent": USER_AGENT}
+    if OPENALEX_API_KEY:
+        headers["Authorization"] = f"Bearer {OPENALEX_API_KEY}"
+    print("OpenAlex: using OPENALEX_API_KEY." if OPENALEX_API_KEY
+          else "OpenAlex: no OPENALEX_API_KEY set, calling keyless.")
     works = []
     for aid in AUTHOR_IDS:
         cursor = "*"
@@ -71,14 +163,9 @@ def fetch_works():
                 "per-page": 50,
                 "cursor": cursor,
                 "select": "id,doi,title,publication_date,primary_location,authorships,type",
-                "mailto": "hcho88@krri.re.kr",
             })
-            req = urllib.request.Request(
-                f"https://api.openalex.org/works?{params}",
-                headers={"User-Agent": "wheee88.github.io publication updater"},
-            )
-            with urllib.request.urlopen(req, timeout=60) as resp:
-                data = json.load(resp)
+            data = fetch_json(f"https://api.openalex.org/works?{params}", headers,
+                              label=f"OpenAlex author {aid}")
             works.extend(data["results"])
             cursor = data["meta"].get("next_cursor")
     return works
@@ -135,13 +222,11 @@ EXCLUDE_TITLES = frozenset(norm_title(t) for t in (
 
 def fetch_orcid_missing(known, known_titles):
     """Return entries from the ORCID public record whose DOI is unknown."""
-    req = urllib.request.Request(
+    groups = fetch_json(
         f"https://pub.orcid.org/v3.0/{ORCID_ID}/works",
-        headers={"Accept": "application/json",
-                 "User-Agent": "wheee88.github.io publication updater"},
-    )
-    with urllib.request.urlopen(req, timeout=60) as resp:
-        groups = json.load(resp).get("group", [])
+        {"Accept": "application/json", "User-Agent": USER_AGENT},
+        label="ORCID works",
+    ).get("group", [])
 
     added = []
     for g in groups:
